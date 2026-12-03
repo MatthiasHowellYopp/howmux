@@ -56,6 +56,7 @@ func auditDir() (string, error) {
 // are nil marshal to JSON null, which is the intended "not collected" signal:
 // turn_duration_ms / context_usage_pct / engine are null for deterministic
 // steps (or when kiro-cli didn't report them); tokens / cost are always null.
+// credits is what the step consumed (kiro-cli 3.8+), null when not reported.
 type auditRecord struct {
 	RunID           string   `json:"run_id"`
 	TraceID         *string  `json:"trace_id"` // the pr_review run_id this cycle started from; null if unknown
@@ -71,9 +72,10 @@ type auditRecord struct {
 	ContextUsagePct *float64 `json:"context_usage_pct"` // kiro-cli stream-json; null if not reported
 	Engine          *string  `json:"engine"`            // "v2" | "v3"; null for deterministic steps
 	CreditRate      *float64 `json:"credit_rate"`       // model's credit rate multiplier; null if not reported
+	Credits         *float64 `json:"credits"`           // credits the step consumed; null if not reported
 	DurationMs      int64    `json:"duration_ms"`       // wall-clock, always captured
 	Tokens          *int64   `json:"tokens"`            // ALWAYS null — kiro-cli reports none
-	Cost            *int64   `json:"cost"`              // ALWAYS null — kiro-cli reports none
+	Cost            *int64   `json:"cost"`              // ALWAYS null — credits have no currency price in the stream
 	Detail          string   `json:"detail"`
 	Timestamp       string   `json:"timestamp"` // ISO-8601 UTC
 }
@@ -154,7 +156,7 @@ func (a *AuditLog) record(s auditStep) error {
 		agentPtr = &s.agent
 	}
 	var modelPtr, enginePtr *string
-	var turnDurationMs, contextUsagePct, creditRate *float64
+	var turnDurationMs, contextUsagePct, creditRate, credits *float64
 	var durationMs int64
 	if s.meta != nil {
 		durationMs = s.meta.DurationMs
@@ -169,6 +171,7 @@ func (a *AuditLog) record(s auditStep) error {
 			enginePtr = &e
 		}
 		creditRate = s.meta.CreditRate
+		credits = s.meta.Credits
 	}
 
 	var traceIDPtr *string
@@ -192,6 +195,7 @@ func (a *AuditLog) record(s auditStep) error {
 		ContextUsagePct: contextUsagePct,
 		Engine:          enginePtr,
 		CreditRate:      creditRate,
+		Credits:         credits,
 		DurationMs:      durationMs,
 		Tokens:          nil,
 		Cost:            nil,

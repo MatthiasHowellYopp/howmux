@@ -20,8 +20,14 @@
 //     `kind: turn_completion` (`elapsedTime`, ms) and `kind: context_usage`
 //     (`usagePercentage`).
 //
-// Neither engine reports billed tokens or cost, so there is nothing here for
-// them; audit records keep those fields as explicit null.
+// Credits (kiro-cli 3.8.0+): each turn's `metadata` event also carries
+// `meteringUsage: [{"value": n, "unit": "credit"}]`, the credits the turn
+// consumed (the figure `/usage` shows). Meta.Credits sums them over the run;
+// if no `metadata` event carried any, the last `session_usage` update's
+// `credits[].usage` stands in. nil means not reported, never zero.
+//
+// Neither engine reports billed tokens, and credits carry no currency price,
+// so audit records keep tokens and cost as explicit null.
 //
 // The engine is whatever kiro-cli's `chat.agentEngine` setting selects; one-
 // shot calls do not pin it (matching kiro_oneshot.py), and the engine that
@@ -65,8 +71,11 @@ type Meta struct {
 	Model string
 	// CreditRate is Model's rateMultiplier from the same option (relative
 	// credit cost per unit of usage); nil if not reported. A rate, not
-	// credits consumed: kiro-cli reports no usage totals.
+	// credits consumed (see Credits).
 	CreditRate *float64
+	// Credits is what the run consumed, in kiro-cli credits (3.8.0+); nil if
+	// the stream carried none (older kiro-cli).
+	Credits *float64
 
 	// RunError is the last runError event's "<stage>: <message>" ("" if
 	// none). In stream-json mode both engines report failures (e.g. an
@@ -93,8 +102,9 @@ type eventData struct {
 	Engine string `json:"engine"`
 
 	// metadata (V2)
-	TurnDurationMs         *float64 `json:"turnDurationMs"`
-	ContextUsagePercentage *float64 `json:"contextUsagePercentage"`
+	TurnDurationMs         *float64     `json:"turnDurationMs"`
+	ContextUsagePercentage *float64     `json:"contextUsagePercentage"`
+	MeteringUsage          []usageEntry `json:"meteringUsage"` // credits this turn used
 
 	// runError
 	Stage   string `json:"stage"`
@@ -115,13 +125,41 @@ type eventData struct {
 		} `json:"content"`
 		Meta *struct {
 			Kiro *struct {
-				Kind            string   `json:"kind"`
-				ElapsedTime     *float64 `json:"elapsedTime"`
-				UsagePercentage *float64 `json:"usagePercentage"`
+				Kind            string       `json:"kind"`
+				ElapsedTime     *float64     `json:"elapsedTime"`
+				UsagePercentage *float64     `json:"usagePercentage"`
+				Credits         []usageEntry `json:"credits"` // kind: session_usage
 			} `json:"kiro"`
 		} `json:"_meta"`
 		ConfigOptions []configOption `json:"configOptions"`
 	} `json:"update"`
+}
+
+// usageEntry is one metering entry: `metadata.meteringUsage` carries its
+// amount in `value`, a `session_usage` update carries it in `usage`.
+type usageEntry struct {
+	Value *float64 `json:"value"`
+	Usage *float64 `json:"usage"`
+	Unit  string   `json:"unit"`
+}
+
+// creditSum adds up the credit-unit amounts in entries. ok is false when none
+// of them is a credit amount (so "not reported" stays distinct from zero).
+func creditSum(entries []usageEntry) (sum float64, ok bool) {
+	for _, e := range entries {
+		if e.Unit != "credit" {
+			continue
+		}
+		switch {
+		case e.Value != nil:
+			sum += *e.Value
+			ok = true
+		case e.Usage != nil:
+			sum += *e.Usage
+			ok = true
+		}
+	}
+	return sum, ok
 }
 
 // configOption is one entry of a V3 config_option_update. Only the "model"
@@ -167,6 +205,10 @@ func ParseStreamJSON(stdout string) (string, Meta) {
 		chunks      strings.Builder
 		finished    *eventData
 		lastSession string
+
+		metered       float64 // credits summed over `metadata` events
+		haveMetered   bool
+		sessionCredit *float64 // last `session_usage` total
 	)
 
 	for _, line := range strings.Split(stdout, "\n") {
@@ -196,6 +238,10 @@ func ParseStreamJSON(stdout string) (string, Meta) {
 			}
 			if d.ContextUsagePercentage != nil {
 				meta.ContextUsagePct = d.ContextUsagePercentage
+			}
+			if c, ok := creditSum(d.MeteringUsage); ok {
+				metered += c
+				haveMetered = true
 			}
 			if d.SessionID != "" {
 				lastSession = d.SessionID
@@ -227,6 +273,10 @@ func ParseStreamJSON(stdout string) (string, Meta) {
 							meta.TurnDurationMs = k.ElapsedTime
 						case k.Kind == "context_usage" && k.UsagePercentage != nil:
 							meta.ContextUsagePct = k.UsagePercentage
+						case k.Kind == "session_usage":
+							if c, ok := creditSum(k.Credits); ok {
+								sessionCredit = &c
+							}
 						}
 					}
 				}
@@ -235,6 +285,13 @@ func ParseStreamJSON(stdout string) (string, Meta) {
 				lastSession = d.SessionID
 			}
 		}
+	}
+
+	switch {
+	case haveMetered:
+		meta.Credits = &metered
+	case sessionCredit != nil:
+		meta.Credits = sessionCredit
 	}
 
 	text := chunks.String()
