@@ -102,9 +102,9 @@ type eventData struct {
 	Engine string `json:"engine"`
 
 	// metadata (V2)
-	TurnDurationMs         *float64     `json:"turnDurationMs"`
-	ContextUsagePercentage *float64     `json:"contextUsagePercentage"`
-	MeteringUsage          []usageEntry `json:"meteringUsage"` // credits this turn used
+	TurnDurationMs         *float64        `json:"turnDurationMs"`
+	ContextUsagePercentage *float64        `json:"contextUsagePercentage"`
+	MeteringUsage          json.RawMessage `json:"meteringUsage"` // credits this turn used; decoded by creditSum
 
 	// runError
 	Stage   string `json:"stage"`
@@ -125,37 +125,35 @@ type eventData struct {
 		} `json:"content"`
 		Meta *struct {
 			Kiro *struct {
-				Kind            string       `json:"kind"`
-				ElapsedTime     *float64     `json:"elapsedTime"`
-				UsagePercentage *float64     `json:"usagePercentage"`
-				Credits         []usageEntry `json:"credits"` // kind: session_usage
+				Kind            string          `json:"kind"`
+				ElapsedTime     *float64        `json:"elapsedTime"`
+				UsagePercentage *float64        `json:"usagePercentage"`
+				Credits         json.RawMessage `json:"credits"` // kind: session_usage; decoded by creditSum
 			} `json:"kiro"`
 		} `json:"_meta"`
 		ConfigOptions []configOption `json:"configOptions"`
 	} `json:"update"`
 }
 
-// usageEntry is one metering entry: `metadata.meteringUsage` carries its
-// amount in `value`, a `session_usage` update carries it in `usage`.
-type usageEntry struct {
-	Value *float64 `json:"value"`
-	Usage *float64 `json:"usage"`
-	Unit  string   `json:"unit"`
-}
-
-// creditSum adds up the credit-unit amounts in entries. ok is false when none
-// of them is a credit amount (so "not reported" stays distinct from zero).
-func creditSum(entries []usageEntry) (sum float64, ok bool) {
+// creditSum adds up the credit-unit amounts in a usage list, reading each
+// entry's numeric `key` ("value" in `metadata.meteringUsage`, "usage" in a
+// `session_usage` update). The list is decoded loosely on purpose: a
+// malformed entry, or a malformed list, is skipped here instead of failing the
+// whole event's decode, which would also drop the event's other fields (turn
+// duration, context usage). ok is false when no entry is a credit amount, so
+// "not reported" stays distinct from zero.
+func creditSum(raw json.RawMessage, key string) (sum float64, ok bool) {
+	var entries []any
+	if len(raw) == 0 || json.Unmarshal(raw, &entries) != nil {
+		return 0, false
+	}
 	for _, e := range entries {
-		if e.Unit != "credit" {
+		obj, isObj := e.(map[string]any)
+		if !isObj || obj["unit"] != "credit" {
 			continue
 		}
-		switch {
-		case e.Value != nil:
-			sum += *e.Value
-			ok = true
-		case e.Usage != nil:
-			sum += *e.Usage
+		if v, isNum := obj[key].(float64); isNum {
+			sum += v
 			ok = true
 		}
 	}
@@ -239,7 +237,7 @@ func ParseStreamJSON(stdout string) (string, Meta) {
 			if d.ContextUsagePercentage != nil {
 				meta.ContextUsagePct = d.ContextUsagePercentage
 			}
-			if c, ok := creditSum(d.MeteringUsage); ok {
+			if c, ok := creditSum(d.MeteringUsage, "value"); ok {
 				metered += c
 				haveMetered = true
 			}
@@ -274,7 +272,7 @@ func ParseStreamJSON(stdout string) (string, Meta) {
 						case k.Kind == "context_usage" && k.UsagePercentage != nil:
 							meta.ContextUsagePct = k.UsagePercentage
 						case k.Kind == "session_usage":
-							if c, ok := creditSum(k.Credits); ok {
+							if c, ok := creditSum(k.Credits, "usage"); ok {
 								sessionCredit = &c
 							}
 						}

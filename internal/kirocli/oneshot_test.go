@@ -304,8 +304,10 @@ func TestParseStreamJSON_Credits(t *testing.T) {
 		stream string
 		want   *float64
 	}{
-		{"credits_sum_over_turns", lines(t, metadata("c1", credit(0.25)), session("c1", 0.25),
-			metadata("c1", credit(0.5)), session("c1", 0.75), finished("c1")), f(0.75)},
+		// session_usage totals differ from the metadata sum, so a parser that
+		// let session_usage win, or took only the last metadata, would fail.
+		{"credits_sum_over_turns", lines(t, metadata("c1", credit(0.25)), session("c1", 9),
+			metadata("c1", credit(0.5)), session("c1", 9), finished("c1")), f(0.75)},
 		{"credits_session_usage_fallback", lines(t, session("c2", 0.1), session("c2", 0.3), finished("c2")), f(0.3)},
 		{"credits_ignores_junk", lines(t, metadata("c3", m{"value": 5, "unit": "token"},
 			m{"value": "x", "unit": "credit"}, m{"unit": "credit"}), finished("c3")), nil},
@@ -321,5 +323,39 @@ func TestParseStreamJSON_Credits(t *testing.T) {
 				t.Errorf("Credits = %v, want %v", meta.Credits, *tc.want)
 			}
 		})
+	}
+}
+
+// A malformed metering entry must cost only that entry: the good credits and
+// the event's other fields (turn duration, context usage) still come through,
+// as they do in the Python parser.
+func TestParseStreamJSON_CreditsMalformedEntryKeepsEvent(t *testing.T) {
+	stream := lines(t,
+		m{"type": "metadata", "data": m{
+			"sessionId":              "c5",
+			"turnDurationMs":         1234,
+			"contextUsagePercentage": 5,
+			"meteringUsage": []any{
+				m{"value": 0.5, "unit": "credit"},
+				m{"value": "x", "unit": "credit"},
+				"nope",
+			}}},
+		m{"type": "runFinished", "data": m{"sessionId": "c5", "finalText": "OK"}},
+	)
+	_, meta := ParseStreamJSON(stream)
+	if meta.Credits == nil || *meta.Credits != 0.5 {
+		t.Errorf("Credits = %v, want 0.5", meta.Credits)
+	}
+	if meta.TurnDurationMs == nil || *meta.TurnDurationMs != 1234 {
+		t.Errorf("TurnDurationMs = %v, want 1234 (event must survive a bad entry)", meta.TurnDurationMs)
+	}
+	if meta.ContextUsagePct == nil || *meta.ContextUsagePct != 5 {
+		t.Errorf("ContextUsagePct = %v, want 5", meta.ContextUsagePct)
+	}
+
+	// A metering list that is not a list at all is also just "no credits".
+	bad := lines(t, m{"type": "metadata", "data": m{"turnDurationMs": 7, "meteringUsage": "oops"}})
+	if _, meta := ParseStreamJSON(bad); meta.Credits != nil || meta.TurnDurationMs == nil {
+		t.Errorf("non-list meteringUsage: Credits %v, TurnDurationMs %v", meta.Credits, meta.TurnDurationMs)
 	}
 }
