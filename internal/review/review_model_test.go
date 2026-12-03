@@ -115,11 +115,14 @@ func TestKiroOneshotMeta_RecordsReportedModelAndRate(t *testing.T) {
 	t.Cleanup(func() { kiroOneshotFunc = orig })
 	rate := 1.3
 	kiroOneshotFunc = func(ctx context.Context, agentName, model, prompt string) (kirocli.Result, error) {
-		return kirocli.Result{Text: "OK", Meta: kirocli.Meta{Model: "claude-sonnet-4.6", CreditRate: &rate}}, nil
+		return kirocli.Result{Text: "OK", Meta: kirocli.Meta{Model: "claude-sonnet-4.6", CreditRate: &rate, Credits: &rate}}, nil
 	}
 	res, err := kiroOneshotMeta(context.Background(), "review-auditor", "", "p")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if res.Credits == nil || *res.Credits != 1.3 {
+		t.Errorf("Credits not carried through: %v", res.Credits)
 	}
 	if res.Model != "claude-sonnet-4.6" || res.CreditRate == nil || *res.CreditRate != 1.3 {
 		t.Errorf("got model %q rate %v, want claude-sonnet-4.6 / 1.3", res.Model, res.CreditRate)
@@ -135,7 +138,8 @@ func TestKiroOneshotMeta_RecordsReportedModelAndRate(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("PR_REVIEW_DIR", root)
 	a := NewAuditLog("run1", "o/r", 1)
-	meta := &OneshotResult{Model: "claude-sonnet-4.6", CreditRate: &rate}
+	credits := 0.22
+	meta := &OneshotResult{Model: "claude-sonnet-4.6", CreditRate: &rate, Credits: &credits}
 	if err := a.record(auditStep{step: "auditor", status: "pass", agent: "review-auditor", meta: meta}); err != nil {
 		t.Fatal(err)
 	}
@@ -148,6 +152,12 @@ func TestKiroOneshotMeta_RecordsReportedModelAndRate(t *testing.T) {
 	}
 	if v, present := lines[1]["credit_rate"]; !present || v != nil {
 		t.Errorf("deterministic step: credit_rate = %v (present %v), want explicit null", v, present)
+	}
+	if lines[0]["credits"] != 0.22 {
+		t.Errorf("auditor record: credits = %v, want 0.22", lines[0]["credits"])
+	}
+	if v, present := lines[1]["credits"]; !present || v != nil {
+		t.Errorf("deterministic step: credits = %v (present %v), want explicit null", v, present)
 	}
 }
 

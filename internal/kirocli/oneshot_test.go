@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -279,5 +280,82 @@ func TestParseStreamJSON_Model(t *testing.T) {
 				t.Errorf("CreditRate = %v, want %v", meta.CreditRate, *tc.wantRate)
 			}
 		})
+	}
+}
+
+// TestParseStreamJSON_Credits mirrors the credits cases in ai-resources
+// workflows/tests/test_oneshot_parse.py. Keep the two in lockstep.
+func TestParseStreamJSON_Credits(t *testing.T) {
+	metadata := func(sid string, entries ...any) m {
+		return m{"type": "metadata", "data": m{"sessionId": sid, "meteringUsage": entries}}
+	}
+	credit := func(v any) m { return m{"value": v, "unit": "credit", "unitPlural": "credits"} }
+	session := func(sid string, v float64) m {
+		return m{"type": "sessionUpdate", "data": m{"sessionId": sid, "update": m{
+			"sessionUpdate": "session_info_update",
+			"_meta": m{"kiro": m{"kind": "session_usage", "credits": []any{
+				m{"usage": v, "unit": "credit"}}}}}}}
+	}
+	finished := func(sid string) m {
+		return m{"type": "runFinished", "data": m{"sessionId": sid, "finalText": "OK"}}
+	}
+	cases := []struct {
+		name   string
+		stream string
+		want   *float64
+	}{
+		// session_usage totals differ from the metadata sum, so a parser that
+		// let session_usage win, or took only the last metadata, would fail.
+		{"credits_sum_over_turns", lines(t, metadata("c1", credit(0.25)), session("c1", 9),
+			metadata("c1", credit(0.5)), session("c1", 9), finished("c1")), f(0.75)},
+		{"credits_session_usage_fallback", lines(t, session("c2", 0.1), session("c2", 0.3), finished("c2")), f(0.3)},
+		{"credits_ignores_junk", lines(t, metadata("c3", m{"value": 5, "unit": "token"},
+			m{"value": "x", "unit": "credit"}, m{"unit": "credit"}), finished("c3")), nil},
+		{"credits_absent_is_nil_not_zero", lines(t, chunk("c4", "hi"), finished("c4")), nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, meta := ParseStreamJSON(tc.stream)
+			switch {
+			case tc.want == nil && meta.Credits != nil:
+				t.Errorf("Credits = %v, want nil", *meta.Credits)
+			case tc.want != nil && (meta.Credits == nil || math.Abs(*meta.Credits-*tc.want) > 1e-9):
+				t.Errorf("Credits = %v, want %v", meta.Credits, *tc.want)
+			}
+		})
+	}
+}
+
+// A malformed metering entry must cost only that entry: the good credits and
+// the event's other fields (turn duration, context usage) still come through,
+// as they do in the Python parser.
+func TestParseStreamJSON_CreditsMalformedEntryKeepsEvent(t *testing.T) {
+	stream := lines(t,
+		m{"type": "metadata", "data": m{
+			"sessionId":              "c5",
+			"turnDurationMs":         1234,
+			"contextUsagePercentage": 5,
+			"meteringUsage": []any{
+				m{"value": 0.5, "unit": "credit"},
+				m{"value": "x", "unit": "credit"},
+				"nope",
+			}}},
+		m{"type": "runFinished", "data": m{"sessionId": "c5", "finalText": "OK"}},
+	)
+	_, meta := ParseStreamJSON(stream)
+	if meta.Credits == nil || *meta.Credits != 0.5 {
+		t.Errorf("Credits = %v, want 0.5", meta.Credits)
+	}
+	if meta.TurnDurationMs == nil || *meta.TurnDurationMs != 1234 {
+		t.Errorf("TurnDurationMs = %v, want 1234 (event must survive a bad entry)", meta.TurnDurationMs)
+	}
+	if meta.ContextUsagePct == nil || *meta.ContextUsagePct != 5 {
+		t.Errorf("ContextUsagePct = %v, want 5", meta.ContextUsagePct)
+	}
+
+	// A metering list that is not a list at all is also just "no credits".
+	bad := lines(t, m{"type": "metadata", "data": m{"turnDurationMs": 7, "meteringUsage": "oops"}})
+	if _, meta := ParseStreamJSON(bad); meta.Credits != nil || meta.TurnDurationMs == nil {
+		t.Errorf("non-list meteringUsage: Credits %v, TurnDurationMs %v", meta.Credits, meta.TurnDurationMs)
 	}
 }

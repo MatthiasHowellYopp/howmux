@@ -38,6 +38,7 @@ type OneshotResult struct {
 	Engine          string // "v2" | "v3"
 	StopReason      string
 	CreditRate      *float64 // the model's credit rate multiplier; nil if not reported
+	Credits         *float64 // credits the call consumed (kiro-cli 3.8+); nil if not reported
 }
 
 // kiroOneshotMeta calls the existing kiroOneshotFunc seam and wraps it with
@@ -65,6 +66,7 @@ func kiroOneshotMeta(ctx context.Context, agentName, model, prompt string) (Ones
 	out := OneshotResult{
 		Model:           recorded,
 		CreditRate:      res.CreditRate,
+		Credits:         res.Credits,
 		DurationMs:      dur,
 		TurnDurationMs:  res.TurnDurationMs,
 		ContextUsagePct: res.ContextUsagePct,
